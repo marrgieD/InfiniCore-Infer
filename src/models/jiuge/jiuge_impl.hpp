@@ -21,7 +21,11 @@ struct DeviceResource {
     std::shared_ptr<Tensor> w_in_embd, w_out_norm, w_out_embd, sin_table,
         cos_table;
     std::vector<std::shared_ptr<Tensor>> w_attn_norm, w_attn_qkv, b_attn_qkv, w_attn_out,
-        w_ffn_norm, w_ffn_gate_up, w_ffn_down;
+        w_ffn_norm; // w_ffn_gate_up, w_ffn_down;
+    // ===== 同时保留 FFN 和 MoE 的权重向量 =====
+    // 对于任何一个模型，下面两组中必有一组是空的
+    std::vector<std::shared_ptr<Tensor>> w_ffn_gate_up, w_ffn_down;
+    std::vector<std::shared_ptr<Tensor>> w_moe_gate, w_moe_w1, w_moe_w2, w_moe_w3;
     // Streams
     infinirtStream_t stream;
     // Communicator
@@ -36,6 +40,8 @@ struct InferState {
     bool loaded = false;
     bool proceed = false;
     bool exit_flag = false;
+bool load_failed = false;
+
 };
 
 struct InferRequest {

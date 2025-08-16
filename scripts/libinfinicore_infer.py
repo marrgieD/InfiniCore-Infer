@@ -1,5 +1,5 @@
 import ctypes
-from ctypes import c_size_t, c_uint, c_int, c_float, c_void_p, POINTER
+from ctypes import c_size_t, c_uint, c_int, c_float, c_void_p, POINTER, Union, Structure
 import os
 
 
@@ -50,7 +50,33 @@ class JiugeMetaCStruct(ctypes.Structure):
         ("epsilon", c_float),
         ("theta", c_float),
         ("end_token", c_uint),
+        # ===== 新增MoE元数据 =====
+        ("num_local_experts", c_size_t),
+        ("num_experts_per_tok", c_size_t),
     ]
+
+# ===== 使用 Union 来兼容 FFN 和 MoE =====
+class _FFNWeights(Structure):
+    _fields_ = [
+        ("ffn_gate_up", POINTER(c_void_p)),
+        ("ffn_down", POINTER(c_void_p)),
+    ]
+
+class _MoEWeights(Structure):
+    _fields_ = [
+        ("moe_gate", POINTER(c_void_p)),
+        ("moe_w1", POINTER(c_void_p)),
+        ("moe_w2", POINTER(c_void_p)),
+        ("moe_w3", POINTER(c_void_p)),
+    ]
+
+class _FFNOrMoE(Union):
+    _fields_ = [
+        ("ffn", _FFNWeights),
+        ("moe", _MoEWeights),
+    ]
+    # 允许直接访问 ffn_gate_up 等
+    _anonymous_ = ("ffn", "moe")
 
 
 # Define the JiugeWeights struct
@@ -68,10 +94,13 @@ class JiugeWeightsCStruct(ctypes.Structure):
         ("attn_qkv_b", POINTER(c_void_p)),
         ("attn_o", POINTER(c_void_p)),
         ("ffn_norm", POINTER(c_void_p)),
-        ("ffn_gate_up", POINTER(c_void_p)),
-        ("ffn_down", POINTER(c_void_p)),
+        # ("ffn_gate_up", POINTER(c_void_p)), #多出来了
+        # ("ffn_down", POINTER(c_void_p)),
+        # 嵌入 Union
+        ("_ffn_or_moe", _FFNOrMoE),
     ]
-
+    # 允许直接访问 ffn_gate_up 等
+    _anonymous_ = ("_ffn_or_moe",)
 
 class JiugeModelCSruct(ctypes.Structure):
     pass

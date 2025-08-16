@@ -15,6 +15,8 @@ typedef struct
     size_t nlayer, d, nh, nkvh, dh, di, dctx, dvoc;
     float epsilon, theta;
     uint32_t end_token;
+    size_t num_local_experts;   
+    size_t num_experts_per_tok; 
 } JiugeMeta;
 
 typedef struct
@@ -39,10 +41,28 @@ typedef struct
     const void *const *attn_o;
     // nlayer * [d]
     const void *const *ffn_norm;
-    // nlayer * [ndev, 2 * di / ndev, d]
-    const void *const *ffn_gate_up;
-    // nlayer * [ndev, d, di / ndev]
-    const void *const *ffn_down;
+
+        // ===== 使用 union 来兼容 FFN 和 MoE =====
+    union {
+        // --- 原有 FFN 权重 ---
+        struct {
+            // nlayer * [ndev, 2 * di / ndev, d]
+            const void *const *ffn_gate_up;
+            // nlayer * [ndev, d, di / ndev]
+            const void *const *ffn_down;
+        };
+        // --- 新增 MoE 权重 ---
+        struct {
+            // nlayer * [d, E]
+            const void *const *moe_gate;
+            // nlayer * [E, di, d]
+            const void *const *moe_w1;
+            // nlayer * [E, d, di]
+            const void *const *moe_w2;
+            // nlayer * [E, di, d]
+            const void *const *moe_w3;
+        };
+    };
 } JiugeWeights;
 
 //////////////////// APIs ///////////////////////

@@ -16,6 +16,7 @@ from infer_task import InferTask, KVCache
 from ctypes import POINTER, c_float, c_int, c_uint, c_void_p, byref
 import os
 from pathlib import Path
+from safetensors.torch import load_file as safe_load 
 import safetensors
 import sys
 import time
@@ -25,6 +26,88 @@ import torch
 import transformers
 
 torch.set_default_device("cpu")
+def dump_model_info(config, state_dict, output_path="model_summary.txt"):
+    with open(output_path, "w") as f:
+        f.write("========== Config ==========\n")
+        for k, v in config.items():
+            f.write(f"{k}: {v}\n")
+        f.write("\n========== Weights ==========\n")
+        for name, tensor in state_dict.items():
+            f.write(f"{name}: {tuple(tensor.shape)}\n")
+# mixtral_naming.py
+class MixtralWeightsNaming:
+    # ---------- Router ----------
+    def gate(self, i):           # router linear (d → E)
+        return f"model.layers.{i}.block_sparse_moe.gate.weight"
+
+    # ---------- Experts ----------
+    def w1(self, i, e):          # expert ffn.w1
+        return f"model.layers.{i}.block_sparse_moe.experts.{e}.w1.weight"
+    def w2(self, i, e):          # expert ffn.w2  (down proj)
+        return f"model.layers.{i}.block_sparse_moe.experts.{e}.w2.weight"
+    def w3(self, i, e):          # expert ffn.w3
+        return f"model.layers.{i}.block_sparse_moe.experts.{e}.w3.weight"
+
+    # ---------- 仍要复用的 LLaMA 命名 ----------
+    def input_embd(self):        # 下面 3 个直接沿用
+        return "model.embed_tokens.weight"
+    def output_norm(self):
+        return "model.norm.weight"
+    def output_embd(self):
+        return "lm_head.weight"
+    def attn_norm(self, i):
+        return f"model.layers.{i}.input_layernorm.weight"
+    def attn_q(self, i):
+        return f"model.layers.{i}.self_attn.q_proj.weight"
+    def attn_k(self, i):
+        return f"model.layers.{i}.self_attn.k_proj.weight"
+    def attn_v(self, i):
+        return f"model.layers.{i}.self_attn.v_proj.weight"
+    def attn_o(self, i):
+        return f"model.layers.{i}.self_attn.o_proj.weight"
+    def ffn_norm(self, i):
+        return f"model.layers.{i}.post_attention_layernorm.weight"
+
+    # # ---------- 判断这份 state_dict 是不是 MoE ----------
+    def match(state_dict):
+        return (
+            "model.norm.weight" in state_dict
+            and "model.layers.0.block_sparse_moe.gate.weight" in state_dict
+        )
+
+class JiugeMetaFromMixtral(JiugeMetaCStruct):
+    def __init__(self, config, dtype=torch.float16, max_tokens=None):
+        # 复用 Llama 的字段，额外不需要 scale_*，Mixtral 官方没用到
+        dt = {
+            torch.float16: DataType.INFINI_DTYPE_F16,
+            torch.float32: DataType.INFINI_DTYPE_F32,
+            torch.bfloat16: DataType.INFINI_DTYPE_BF16,
+        }[dtype]
+
+        super().__init__(
+            dt_logits = dt,
+            nlayer    = config["num_hidden_layers"],
+            d         = config["hidden_size"],
+            nh        = config["num_attention_heads"],
+            nkvh      = config.get("num_key_value_heads", config["num_attention_heads"]),
+            dh        = config["hidden_size"] // config["num_attention_heads"],
+            di        = config["intermediate_size"],      # == expert hidden 4d
+            dctx=(
+                config["max_position_embeddings"] if max_tokens is None else max_tokens
+            ),
+            dvoc      = config["vocab_size"],
+            epsilon   = config["rms_norm_eps"],
+            theta     = (config["rope_theta"] if "rope_theta" in config else 100000.0),
+            end_token = 2,   # 与 Llama 相同
+        )
+        self.scale_input =1.0
+        self.scale_output =1.0
+        self.scale_o =1.0
+        self.scale_down =1.0
+        # MoE 额外参数
+        self.num_local_experts   = config["num_local_experts"]        # E
+        self.num_experts_per_tok = config["num_experts_per_tok"]      # top-k
+        self.torch_dtype_logits  = dtype
 
 
 class LlamaWeightsNaming:
@@ -348,6 +431,121 @@ class JiugeWeightsImpl(JiugeWeightsCStruct):
         self.ffn_down_ptrs = [self.ffn_down_tensor[i].data_ptr() for i in range(nlayer)]
         self.ffn_down = (c_void_p * nlayer)(*self.ffn_down_ptrs)
 
+class JiugeWeightsImplMoE(JiugeWeightsCStruct):
+   # ----------  Python 构造 ----------
+    def __init__(self,
+                 meta,                 # JiugeMetaFromMixtral
+                 naming,               # MixtralWeightsNaming
+                 state_dict: dict,
+                 torch_dt_mat=torch.float16,
+                 torch_dt_norm=torch.float32,
+                 ndev=1,
+                 transpose_weight=True):
+        # ========== 一、dtype & 基本量 ==========
+        self.nlayer = nL = meta.nlayer
+        self.dt_mat  = DataType.INFINI_DTYPE_F16 if torch_dt_mat==torch.float16 else DataType.INFINI_DTYPE_F32
+        self.dt_norm = DataType.INFINI_DTYPE_F32
+        self.transpose_linear_weights = 1 if transpose_weight else 0
+
+        nh, nkvh, dh = meta.nh, meta.nkvh, meta.dh
+        d,  di  = meta.d,  meta.di
+        E       = meta.num_local_experts
+        tp_logits = meta.torch_dtype_logits
+
+        # ========== 二、沿用 JiugeWeightsImpl 的“公共打包” ==========
+        # -- 嵌入 & 输出 --
+        self._in_emb = state_dict["model.embed_tokens.weight"].to(tp_logits).contiguous()
+        self.input_embd = self._in_emb.data_ptr()
+
+        self._out_norm = state_dict["model.norm.weight"].to(torch_dt_norm).contiguous()
+        self.output_norm = self._out_norm.data_ptr()
+
+        self._out_emb = state_dict["lm_head.weight"].to(torch_dt_mat).contiguous()
+        if not transpose_weight:   # Ascend 情况
+            self._out_emb = self._out_emb.t().contiguous()
+        self.output_embd = self._out_emb.data_ptr()
+
+        # -- Attention norm/QKV/O --
+        self._attn_norm  = []
+        self._attn_qkv   = []
+        self._attn_qkv_b = []
+        self._attn_o     = []
+
+        for i in range(nL):
+            # RMSNorm
+            t_norm = state_dict[f"model.layers.{i}.input_layernorm.weight"].to(torch_dt_norm).contiguous()
+            self._attn_norm.append(t_norm)
+
+            # QKV  (同 JiugeWeightsImpl)
+            Q = state_dict[f"model.layers.{i}.self_attn.q_proj.weight"].reshape(nh,2,dh//2,d).transpose(1,2)
+            K = state_dict[f"model.layers.{i}.self_attn.k_proj.weight"].reshape(nkvh,2,dh//2,d).transpose(1,2)
+            V = state_dict[f"model.layers.{i}.self_attn.v_proj.weight"].reshape(nkvh,dh//2,2,d)
+            qkv = torch.concat([Q,K,V]).to(torch_dt_mat)
+            if not transpose_weight:
+                qkv = qkv.reshape(ndev,(nh+2*nkvh)//ndev*dh,d).transpose(1,2).contiguous()
+            self._attn_qkv.append(qkv)
+
+            # bias（可选）
+            if f"model.layers.{i}.self_attn.q_proj.bias" in state_dict:
+                QB = state_dict[f"model.layers.{i}.self_attn.q_proj.bias"].reshape(nh,2,dh//2).transpose(1,2)
+                KB = state_dict[f"model.layers.{i}.self_attn.k_proj.bias"].reshape(nkvh,2,dh//2).transpose(1,2)
+                VB = state_dict[f"model.layers.{i}.self_attn.v_proj.bias"].reshape(nkvh,dh//2,2)
+                qkv_b = torch.concat([QB,KB,VB]).to(tp_logits)
+                self._attn_qkv_b.append(qkv_b)
+            else:
+                self._attn_qkv_b = None  # 全层都没有 bias
+
+            # O-proj
+            O = state_dict[f"model.layers.{i}.self_attn.o_proj.weight"].to(torch_dt_mat)
+            if transpose_weight:
+                O = O.reshape(d,ndev,nh//ndev*dh).transpose(0,1).contiguous()
+            else:
+                O = O.t().contiguous()
+            self._attn_o.append(O)
+
+        # 指针数组
+        self.attn_norm = (c_void_p * nL)(*[t.data_ptr() for t in self._attn_norm])
+        self.attn_qkv  = (c_void_p * nL)(*[t.data_ptr() for t in self._attn_qkv])
+        if self._attn_qkv_b:
+            self.attn_qkv_b = (c_void_p * nL)(*[t.data_ptr() for t in self._attn_qkv_b])
+        else:
+            self.attn_qkv_b = None
+        self.attn_o    = (c_void_p * nL)(*[t.data_ptr() for t in self._attn_o])
+
+        # ffn RMSNorm（MoE 前的 LayerNorm）
+        self._ffn_norm = [
+            state_dict[f"model.layers.{i}.post_attention_layernorm.weight"].to(torch_dt_norm).contiguous()
+            for i in range(nL)
+        ]
+        self.ffn_norm = (c_void_p * nL)(*[t.data_ptr() for t in self._ffn_norm])
+
+        # ========== 三、MoE Router + Experts ==========
+        self._moe_gate = [
+            state_dict[naming.gate(i)].to(torch_dt_mat).contiguous()
+            for i in range(nL)
+        ]
+        self.moe_gate = (c_void_p * nL)(*[t.data_ptr() for t in self._moe_gate])
+
+        w1_all, w3_all, w2_all = [], [], []
+        for i in range(nL):
+            w1_e, w3_e, w2_e = [], [], []
+            for e in range(E):
+                w1_e.append(state_dict[naming.w1(i,e)].to(torch_dt_mat))
+                w3_e.append(state_dict[naming.w3(i,e)].to(torch_dt_mat))
+                w2_e.append(state_dict[naming.w2(i,e)].to(torch_dt_mat))
+            w1 = torch.stack(w1_e)
+            w3 = torch.stack(w3_e)
+            w2 = torch.stack(w2_e)
+            if not transpose_weight:
+                w1 = w1.transpose(1,2).contiguous()  # (E,d,di)
+                w3 = w3.transpose(1,2).contiguous()
+                w2 = w2.transpose(1,2).contiguous()  # (E,di,d)
+            w1_all.append(w1);   w3_all.append(w3);   w2_all.append(w2)
+
+        self.moe_w1 = (c_void_p * nL)(*[t.data_ptr() for t in w1_all])
+        self.moe_w3 = (c_void_p * nL)(*[t.data_ptr() for t in w3_all])
+        self.moe_w2 = (c_void_p * nL)(*[t.data_ptr() for t in w2_all])
+
 
 class JiugeBatchedTask:
     def __init__(self, tasks: List[InferTask]):
@@ -394,14 +592,40 @@ class JiugeForCauslLM:
     def __init__(
         self, model_dir_path, device=DeviceType.DEVICE_TYPE_CPU, ndev=1, max_tokens=None
     ):
-        def load_all_safetensors_from_dir(dir_path_: str):
-            tensors_ = {}
-            dir_path_ = Path(dir_path_)
-            for file in sorted(dir_path_.glob("*.safetensors")):
-                data_ = safetensors.safe_open(file, "pt")
-                for name_ in data_.keys():
-                    tensors_[name_] = data_.get_tensor(name_)
-            return tensors_
+        # def load_all_safetensors_from_dir(dir_path_: str):
+        #     tensors_ = {}
+        #     dir_path_ = Path(dir_path_)
+        #     dir_path_
+        #     for file in sorted(dir_path_.glob("*.safetensors")):
+        #         data_ = safetensors.safe_open(file, "pt")
+        #         print(data_)
+        #         for name_ in data_.keys():
+        #             tensors_[name_] = data_.get_tensor(name_)
+            
+        #     return tensors_
+
+        def load_all_safetensors_from_dir(dir_path: str):
+            """同时支持 *.safetensors 以及 HF shard bin 文件"""
+            weights = {}
+
+            # 1) safetensors
+            for f in Path(dir_path).glob("*.safetensors"):
+                weights.update(safe_load(f))
+
+            # 2) pytorch_model-0000X-of-0000Y.bin 之类
+            for f in Path(dir_path).glob("pytorch_model-*.bin"):
+                sd = torch.load(f, map_location="cpu")
+                # 4.38+ torch.load(..., weights_only=True) 也行
+                weights.update(sd)
+
+            # 3) 单个 pytorch_model.bin
+            if not weights and (Path(dir_path)/"pytorch_model.bin").exists():
+                weights.update(torch.load(Path(dir_path)/"pytorch_model.bin", map_location="cpu"))
+
+            if not weights:
+                raise RuntimeError(f"no weight files found under {dir_path}")
+
+            return weights
 
         print("Loading model weights to host...")
         load_start_time = time.time()
@@ -495,6 +719,21 @@ class JiugeForCauslLM:
                 self.tokenizer = transformers.AutoTokenizer.from_pretrained(
                     model_dir_path
                 )
+
+
+        elif "mixtral" == config["model_type"]:
+            print("我走了")
+            state_dict =  load_all_safetensors_from_dir(model_dir_path)
+            if MixtralWeightsNaming.match(state_dict):
+                self.meta = JiugeMetaFromMixtral(config, max_tokens=max_tokens)
+                self.weights = JiugeWeightsImplMoE(
+                    self.meta,
+                    MixtralWeightsNaming(), 
+                    state_dict,
+                    ndev=ndev, 
+                    transpose_weight=transpose_weight,
+            )
+            self.tokenizer = transformers.AutoTokenizer.from_pretrained(model_dir_path)
         else:
             raise ValueError("Unsupported model architecture")
 
