@@ -130,8 +130,34 @@ std::shared_ptr<Tensor> Tensor::buffer(infiniDtype_t dtype,
     return tensor;
 }
 
+std::shared_ptr<Tensor> Tensor::weight(void *data, infiniDtype_t dtype,
+                                       const std::vector<size_t> &shape) {
+    std::shared_ptr<Tensor> tensor = std::make_shared<Tensor>();
+    auto ndim = shape.size();
+    size_t size = std::accumulate(shape.begin(), shape.end(), dsize(dtype), std::multiplies<size_t>());
+    auto strides = std::vector<ptrdiff_t>(ndim);
+    if (ndim > 0) {
+        strides[ndim - 1] = 1;
+        for (int i = ndim - 2; i >= 0; i--) {
+            strides[i] = strides[i + 1] * shape[i + 1];
+        }
+    }
+
+    tensor->_storage = Storage::create(size);
+    tensor->_desc = TensorDesc::create(dtype, shape, strides);
+    // NOTE: 为兼容部分平台（沐曦）多线程并发对同一host数据执行memcpy卡死问题
+    static std::mutex mutex;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        RUN_INFINI(infinirtMemcpy(tensor->_storage->memory(),
+                                  data, size, INFINIRT_MEMCPY_H2D));
+    }
+
+    tensor->_offset = 0;
+    return tensor;
+}
 // std::shared_ptr<Tensor> Tensor::weight(void *data, infiniDtype_t dtype,
-//                                        const std::vector<size_t> &shape) {
+//                                       const std::vector<size_t> &shape) {
 //     std::shared_ptr<Tensor> tensor = std::make_shared<Tensor>();
 //     auto ndim = shape.size();
 //     size_t size = std::accumulate(shape.begin(), shape.end(), dsize(dtype), std::multiplies<size_t>());
@@ -145,112 +171,145 @@ std::shared_ptr<Tensor> Tensor::buffer(infiniDtype_t dtype,
 
 //     tensor->_storage = Storage::create(size);
 //     tensor->_desc = TensorDesc::create(dtype, shape, strides);
-//     // NOTE: 为兼容部分平台（沐曦）多线程并发对同一host数据执行memcpy卡死问题
-//     static std::mutex mutex;
-//     {
-//         std::lock_guard<std::mutex> lock(mutex);
-// //         printf("DEBUG: infinirtMemcpy - device_ptr=%p, host_ptr=%p, size=%zu\n", tensor->_storage->memory(), data, size);
-// // fflush(stdout); 
-//         RUN_INFINI(infinirtMemcpy(tensor->_storage->memory(),
-//                                   data, size, INFINIRT_MEMCPY_H2D));
+    
+//     // 最关键的修复：确保在正确的设备上下文中执行
+//     RUN_INFINI(infinirtSetDevice(INFINI_DEVICE_MOORE, 0)); // 明确设置使用设备0
+    
+//     if (size > 0 && data != nullptr) {
+//         // 简单直接的内存拷贝，不使用锁页内存等复杂机制
+//         static std::mutex memcpy_mutex;
+//         {
+//             std::lock_guard<std::mutex> lock(memcpy_mutex);
+//             RUN_INFINI(infinirtMemcpy(tensor->_storage->memory(),
+//                                       data, size, INFINIRT_MEMCPY_H2D));
+//         }
 //     }
 
 //     tensor->_offset = 0;
 //     return tensor;
 // }
 
-std::shared_ptr<Tensor> Tensor::weight(void *data, infiniDtype_t dtype,
-                                       const std::vector<size_t> &shape) {
-    std::shared_ptr<Tensor> tensor = std::make_shared<Tensor>();
-    auto ndim = shape.size();
-    size_t size = std::accumulate(shape.begin(), shape.end(), dsize(dtype), std::multiplies<size_t>());
-    
-    printf("DEBUG: Creating tensor of size %zu bytes (%.2f MB)\n", size, size / (1024.0 * 1024.0));
-    
-    if (!data) {
-        throw std::runtime_error("Input data pointer is null");
-    }
-    
-    auto strides = std::vector<ptrdiff_t>(ndim);
-    if (ndim > 0) {
-        strides[ndim - 1] = 1;
-        for (int i = ndim - 2; i >= 0; i--) {
-            strides[i] = strides[i + 1] * shape[i + 1];
-        }
-    }
+// std::shared_ptr<Tensor> Tensor::weight(void *data, infiniDtype_t dtype,
+//                                       const std::vector<size_t> &shape) {
+//     std::shared_ptr<Tensor> tensor = std::make_shared<Tensor>();
+//     auto ndim = shape.size();
+//     size_t size = std::accumulate(shape.begin(), shape.end(), dsize(dtype), std::multiplies<size_t>());
+//     auto strides = std::vector<ptrdiff_t>(ndim);
+//     if (ndim > 0) {
+//         strides[ndim - 1] = 1;
+//         for (int i = ndim - 2; i >= 0; i--) {
+//             strides[i] = strides[i + 1] * shape[i + 1];
+//         }
+//     }
 
-    tensor->_storage = Storage::create(size);
-    tensor->_desc = TensorDesc::create(dtype, shape, strides);
+//     tensor->_storage = Storage::create(size);
+//     tensor->_desc = TensorDesc::create(dtype, shape, strides);
     
-    void* device_ptr = tensor->_storage->memory();
-    if (!device_ptr) {
-        throw std::runtime_error("Device memory pointer is null");
-    }
+//     // 最简单可靠的实现
+//     if (size > 0 && data != nullptr) {
+//         static std::mutex memcpy_mutex;
+//         {
+//             std::lock_guard<std::mutex> lock(memcpy_mutex);
+//             infinirtMemcpy(tensor->_storage->memory(), data, size, INFINIRT_MEMCPY_H2D);
+//         }
+//     }
+
+//     tensor->_offset = 0;
+//     return tensor;
+// }
+
+// std::shared_ptr<Tensor> Tensor::weight(void *data, infiniDtype_t dtype,
+//                                        const std::vector<size_t> &shape) {
+//     std::shared_ptr<Tensor> tensor = std::make_shared<Tensor>();
+//     auto ndim = shape.size();
+//     size_t size = std::accumulate(shape.begin(), shape.end(), dsize(dtype), std::multiplies<size_t>());
     
-    static std::mutex mutex;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
+//     printf("DEBUG: Creating tensor of size %zu bytes (%.2f MB)\n", size, size / (1024.0 * 1024.0));
+    
+//     if (!data) {
+//         throw std::runtime_error("Input data pointer is null");
+//     }
+    
+//     auto strides = std::vector<ptrdiff_t>(ndim);
+//     if (ndim > 0) {
+//         strides[ndim - 1] = 1;
+//         for (int i = ndim - 2; i >= 0; i--) {
+//             strides[i] = strides[i + 1] * shape[i + 1];
+//         }
+//     }
+
+//     tensor->_storage = Storage::create(size);
+//     tensor->_desc = TensorDesc::create(dtype, shape, strides);
+    
+//     void* device_ptr = tensor->_storage->memory();
+//     if (!device_ptr) {
+//         throw std::runtime_error("Device memory pointer is null");
+//     }
+    
+//     static std::mutex mutex;
+//     {
+//         std::lock_guard<std::mutex> lock(mutex);
         
-        const size_t CHUNK_SIZE = 512 * 1024; // 512KB chunks
-        if (size > CHUNK_SIZE) {
-            printf("DEBUG: Using chunked copy, total_size=%zu, chunk_size=%zu\n", size, CHUNK_SIZE);
+//         const size_t CHUNK_SIZE = 512 * 1024; // 512KB chunks
+//         if (size > CHUNK_SIZE) {
+//             printf("DEBUG: Using chunked copy, total_size=%zu, chunk_size=%zu\n", size, CHUNK_SIZE);
             
-            char* src_base = (char*)data;
-            char* dst_base = (char*)device_ptr;
+//             char* src_base = (char*)data;
+//             char* dst_base = (char*)device_ptr;
             
-            for (size_t offset = 0; offset < size; offset += CHUNK_SIZE) {
-                size_t remaining = size - offset;
-                size_t current_chunk = (remaining > CHUNK_SIZE) ? CHUNK_SIZE : remaining;
+//             for (size_t offset = 0; offset < size; offset += CHUNK_SIZE) {
+//                 size_t remaining = size - offset;
+//                 size_t current_chunk = (remaining > CHUNK_SIZE) ? CHUNK_SIZE : remaining;
                 
-                char* src_chunk = src_base + offset;
-                char* dst_chunk = dst_base + offset;
+//                 char* src_chunk = src_base + offset;
+//                 char* dst_chunk = dst_base + offset;
                 
-                // 严格检查边界
-                if (offset + current_chunk > size) {
-                    printf("ERROR: Chunk boundary exceeded! offset=%zu, chunk=%zu, total=%zu\n", 
-                           offset, current_chunk, size);
-                    throw std::runtime_error("Chunk boundary violation");
-                }
+//                 // 严格检查边界
+//                 if (offset + current_chunk > size) {
+//                     printf("ERROR: Chunk boundary exceeded! offset=%zu, chunk=%zu, total=%zu\n", 
+//                            offset, current_chunk, size);
+//                     throw std::runtime_error("Chunk boundary violation");
+//                 }
                 
-                // 验证源地址范围
-                if (src_chunk < src_base || (src_chunk + current_chunk) > (src_base + size)) {
-                    printf("ERROR: Source address out of bounds! src_chunk=%p, src_base=%p, src_end=%p\n",
-                           src_chunk, src_base, src_base + size);
-                    throw std::runtime_error("Source address out of bounds");
-                }
+//                 // 验证源地址范围
+//                 if (src_chunk < src_base || (src_chunk + current_chunk) > (src_base + size)) {
+//                     printf("ERROR: Source address out of bounds! src_chunk=%p, src_base=%p, src_end=%p\n",
+//                            src_chunk, src_base, src_base + size);
+//                     throw std::runtime_error("Source address out of bounds");
+//                 }
                 
-                size_t chunk_num = offset / CHUNK_SIZE + 1;
-                size_t total_chunks = (size + CHUNK_SIZE - 1) / CHUNK_SIZE;
+//                 size_t chunk_num = offset / CHUNK_SIZE + 1;
+//                 size_t total_chunks = (size + CHUNK_SIZE - 1) / CHUNK_SIZE;
                 
-                printf("DEBUG: Chunk %zu/%zu, offset=%zu, size=%zu, src=%p, dst=%p\n", 
-                       chunk_num, total_chunks, offset, current_chunk, src_chunk, dst_chunk);
+//                 printf("DEBUG: Chunk %zu/%zu, offset=%zu, size=%zu, src=%p, dst=%p\n", 
+//                        chunk_num, total_chunks, offset, current_chunk, src_chunk, dst_chunk);
                 
-                // 在memcpy前再次验证地址
-                volatile char test_start = *src_chunk;
-                volatile char test_end = *(src_chunk + current_chunk - 1);
-                (void)test_start; (void)test_end; // 避免unused variable warning
+//                 // 在memcpy前再次验证地址
+//                 volatile char test_start = *src_chunk;
+//                 volatile char test_end = *(src_chunk + current_chunk - 1);
+//                 (void)test_start; (void)test_end; // 避免unused variable warning
                 
-                int result = infinirtMemcpy(dst_chunk, src_chunk, current_chunk, INFINIRT_MEMCPY_H2D);
-                if (result != 0) {
-                    printf("ERROR: Chunk %zu memcpy failed, code=%d\n", chunk_num, result);
-                    throw std::runtime_error("Chunked memcpy failed at chunk " + std::to_string(chunk_num));
-                }
+//                 int result = infinirtMemcpy(dst_chunk, src_chunk, current_chunk, INFINIRT_MEMCPY_H2D);
+//                 if (result != 0) {
+//                     printf("ERROR: Chunk %zu memcpy failed, code=%d\n", chunk_num, result);
+//                     throw std::runtime_error("Chunked memcpy failed at chunk " + std::to_string(chunk_num));
+//                 }
                 
-                // 只在关键点打印进度
-                if (chunk_num % 50 == 0 || chunk_num == total_chunks) {
-                    printf("DEBUG: Progress: %zu/%zu chunks (%.1f%%)\n", 
-                           chunk_num, total_chunks, 100.0 * chunk_num / total_chunks);
-                }
-            }
-            printf("DEBUG: All chunks completed successfully\n");
-        } else {
-            RUN_INFINI(infinirtMemcpy(device_ptr, data, size, INFINIRT_MEMCPY_H2D));
-        }
-    }
+//                 // 只在关键点打印进度
+//                 if (chunk_num % 50 == 0 || chunk_num == total_chunks) {
+//                     printf("DEBUG: Progress: %zu/%zu chunks (%.1f%%)\n", 
+//                            chunk_num, total_chunks, 100.0 * chunk_num / total_chunks);
+//                 }
+//             }
+//             printf("DEBUG: All chunks completed successfully\n");
+//         } else {
+//             RUN_INFINI(infinirtMemcpy(device_ptr, data, size, INFINIRT_MEMCPY_H2D));
+//         }
+//     }
 
-    tensor->_offset = 0;
-    return tensor;
-}
+//     tensor->_offset = 0;
+//     return tensor;
+// }
 std::shared_ptr<Tensor> Tensor::memShare(const std::vector<size_t> &shape, infiniDtype_t dtype_) const {
     auto dtype = dtype_ == INFINI_DTYPE_INVALID ? this->dtype() : dtype_;
     size_t size = std::accumulate(shape.begin(), shape.end(), dsize(dtype), std::multiplies<size_t>());

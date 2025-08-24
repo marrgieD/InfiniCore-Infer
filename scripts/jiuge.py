@@ -519,32 +519,68 @@ class JiugeWeightsImplMoE(JiugeWeightsCStruct):
         ]
         self.ffn_norm = (c_void_p * nL)(*[t.data_ptr() for t in self._ffn_norm])
 
-        # ========== 三、MoE Router + Experts ==========
+        # ========== 三、MoE Router + Experts (实现权重切分) ==========
         self._moe_gate = [
             state_dict[naming.gate(i)].to(torch_dt_mat).contiguous()
             for i in range(nL)
         ]
         self.moe_gate = (c_void_p * nL)(*[t.data_ptr() for t in self._moe_gate])
 
-        w1_all, w3_all, w2_all = [], [], []
-        for i in range(nL):
-            w1_e, w3_e, w2_e = [], [], []
-            for e in range(E):
-                w1_e.append(state_dict[naming.w1(i,e)].to(torch_dt_mat))
-                w3_e.append(state_dict[naming.w3(i,e)].to(torch_dt_mat))
-                w2_e.append(state_dict[naming.w2(i,e)].to(torch_dt_mat))
-            w1 = torch.stack(w1_e)
-            w3 = torch.stack(w3_e)
-            w2 = torch.stack(w2_e)
-            if not transpose_weight:
-                w1 = w1.transpose(1,2).contiguous()  # (E,d,di)
-                w3 = w3.transpose(1,2).contiguous()
-                w2 = w2.transpose(1,2).contiguous()  # (E,di,d)
-            w1_all.append(w1);   w3_all.append(w3);   w2_all.append(w2)
+        # 准备存放最终张量的列表
+        self._w1_sharded_all_layers = []
+        self._w2_sharded_all_layers = []
+        self._w3_sharded_all_layers = []
 
-        self.moe_w1 = (c_void_p * nL)(*[t.data_ptr() for t in w1_all])
-        self.moe_w3 = (c_void_p * nL)(*[t.data_ptr() for t in w3_all])
-        self.moe_w2 = (c_void_p * nL)(*[t.data_ptr() for t in w2_all])
+        for i in range(nL):
+            # 1. 先把一层内所有专家的权重加载并堆叠成一个完整的、巨大的张量
+            w1_full = torch.stack([state_dict[naming.w1(i, e)] for e in range(E)]) # 形状: [E, di, d]
+            w3_full = torch.stack([state_dict[naming.w3(i, e)] for e in range(E)]) # 形状: [E, di, d]
+            w2_full = torch.stack([state_dict[naming.w2(i, e)] for e in range(E)]) # 形状: [E, d, di]
+
+            # 2. 【关键】: 在这里进行张量并行切分
+            # 计算每个设备（rank）应该分到多大的块
+            di_per_partition = di // ndev
+            d_per_partition = d // ndev # 对于w2，是行并行
+
+            w1_shards = []
+            w3_shards = []
+            w2_shards = []
+
+            # 按照设备数，把巨大张量切成 N 个小块
+            for dev_rank in range(ndev):
+                # 对 w1 和 w3 进行列并行切分 (Column Parallelism)
+                # 切分 di 维度，即中间层维度
+                w1_shard = w1_full[:, di_per_partition * dev_rank : di_per_partition * (dev_rank + 1), :]
+                w3_shard = w3_full[:, di_per_partition * dev_rank : di_per_partition * (dev_rank + 1), :]
+                w1_shards.append(w1_shard)
+                w3_shards.append(w3_shard)
+
+                # 对 w2 进行行并行切分 (Row Parallelism)
+                # 切分 d 维度，即隐藏层维度
+                w2_shard = w2_full[:, :, di_per_partition * dev_rank : di_per_partition * (dev_rank + 1)]
+                w2_shards.append(w2_shard)
+
+            # 3. 将切分好的小块，重新拼接成一个大张量
+            # 虽然它最终还是一个大张量，但它在内存里的布局已经是切分好的了
+            # C++端可以通过指针偏移，轻松拿到属于自己的那一小块
+            w1_sharded = torch.cat(w1_shards, dim=1).to(torch_dt_mat).contiguous()
+            w3_sharded = torch.cat(w3_shards, dim=1).to(torch_dt_mat).contiguous()
+            w2_sharded = torch.cat(w2_shards, dim=2).to(torch_dt_mat).contiguous()
+
+            if not transpose_weight:
+                w1_sharded = w1_sharded.permute(0, 2, 1).contiguous()
+                w3_sharded = w3_sharded.permute(0, 2, 1).contiguous()
+                w2_sharded = w2_sharded.permute(0, 2, 1).contiguous()
+            
+            self._w1_sharded_all_layers.append(w1_sharded)
+            self._w2_sharded_all_layers.append(w2_sharded)
+            self._w3_sharded_all_layers.append(w3_sharded)
+
+        # 4. 把切分好的张量的指针传给C++
+        self.moe_w1 = (c_void_p * nL)(*[t.data_ptr() for t in self._w1_sharded_all_layers])
+        self.moe_w2 = (c_void_p * nL)(*[t.data_ptr() for t in self._w2_sharded_all_layers])
+        self.moe_w3 = (c_void_p * nL)(*[t.data_ptr() for t in self._w3_sharded_all_layers])
+        # ======================【核心修正区域：结束】======================
 
 
 class JiugeBatchedTask:

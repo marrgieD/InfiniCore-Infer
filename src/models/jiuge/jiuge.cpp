@@ -219,9 +219,9 @@ void createDeviceResource(DeviceResource *rsrc, const JiugeMeta *meta,
             // 这是MoE模型，加载MoE的权重
             w_moe_gate.push_back(getMoeGate(meta, weights, layer));
             w_moe_w1.push_back(getMoeW1(meta, weights, layer));
-            // w_moe_w2.push_back(getMoeW2(meta, weights, layer));
-            // w_moe_w3.push_back(getMoeW3(meta, weights, layer));
-            // printf("DEBUG: MOE Load successfully");
+            w_moe_w2.push_back(getMoeW2(meta, weights, layer));
+            w_moe_w3.push_back(getMoeW3(meta, weights, layer));
+            printf("DEBUG: MOE Load successfully");
         } else {
             // 这是标准的FFN模型，加载FFN的权重
             w_ffn_gate_up.push_back(
@@ -827,145 +827,39 @@ inferBatch(struct JiugeModel *model,
     }
 }
 
-// void launchDevice(const JiugeMeta &meta, const JiugeWeights *weights, DeviceResource *rsrc, InferState &state, InferRequest &req,
-//                   infiniDevice_t device, int idev, int ndev, int dev_id, infinicclComm_t comm) {
-//     // Create Device Resource
-//     fprintf(stderr, "[DEBUG] launchDevice start: device_id=%d\n", dev_id);
-// fflush(stderr);
-
-//     createDeviceResource(rsrc, &meta, weights, device, idev, ndev, dev_id, comm);
-//     {
-//         std::unique_lock<std::mutex> lock(state.mtx);
-//         state.loaded = true;
-//         lock.unlock();
-//         state.cv_load.notify_one();
-//     }
-
-//     // Infer Loop
-//     while (true) {
-//         std::unique_lock<std::mutex> lock(state.mtx);
-//         state.cv_start.wait(lock, [&] { return state.proceed || state.exit_flag; });
-//         // quit if exit_flag is set
-//         if (state.exit_flag) {
-//             break;
-//         }
-
-//         inferDeviceBatch(meta, *rsrc, idev, ndev, req.tokens, req.ntok, req.req_lens, req.nreq, req.req_pos, req.kv_caches, req.temperature, req.topk, req.topp, req.output);
-
-//         state.proceed = false;
-//         lock.unlock();
-//         state.cv_done.notify_one();
-//     }
-
-//     // Clean-Up
-//     releaseDeviceResource(*rsrc);
-// }
-
-void launchDevice(const JiugeMeta &meta, const JiugeWeights *weights, DeviceResource *rsrc,
-                  InferState &state, InferRequest &req,
+void launchDevice(const JiugeMeta &meta, const JiugeWeights *weights, DeviceResource *rsrc, InferState &state, InferRequest &req,
                   infiniDevice_t device, int idev, int ndev, int dev_id, infinicclComm_t comm) {
+    // Create Device Resource
     fprintf(stderr, "[DEBUG] launchDevice start: device_id=%d\n", dev_id);
-    fflush(stderr);
+fflush(stderr);
 
-
-    try {
-        // ========== 加载设备资源（权重拷贝等） ==========
-        createDeviceResource(rsrc, &meta, weights, device, idev, ndev, dev_id, comm);
-
-
-        // 标记加载完成并唤醒主线程
-        {
-            std::lock_guard<std::mutex> lock(state.mtx);
-            state.loaded = true;
-        }
+    createDeviceResource(rsrc, &meta, weights, device, idev, ndev, dev_id, comm);
+    {
+        std::unique_lock<std::mutex> lock(state.mtx);
+        state.loaded = true;
+        lock.unlock();
         state.cv_load.notify_one();
-
-
-    } catch (const std::exception &e) {
-        // 任何异常都认为加载失败；唤醒主线程，避免主线程永等
-        fprintf(stderr, "[ERROR] launchDevice(dev_id=%d) createDeviceResource failed: %s\n", dev_id, e.what());
-        fflush(stderr);
-        {
-            std::lock_guard<std::mutex> lock(state.mtx);
-            state.load_failed = true;
-        }
-        state.cv_load.notify_one();
-        return;  // 别进推理循环了
-    } catch (...) {
-        fprintf(stderr, "[ERROR] launchDevice(dev_id=%d) createDeviceResource failed: unknown exception\n", dev_id);
-        fflush(stderr);
-        {
-            std::lock_guard<std::mutex> lock(state.mtx);
-            state.load_failed = true;
-        }
-        state.cv_load.notify_one();
-        return;
     }
 
-
-    // =================== 推理循环 ===================
+    // Infer Loop
     while (true) {
         std::unique_lock<std::mutex> lock(state.mtx);
         state.cv_start.wait(lock, [&] { return state.proceed || state.exit_flag; });
+        // quit if exit_flag is set
         if (state.exit_flag) {
             break;
         }
+
+        inferDeviceBatch(meta, *rsrc, idev, ndev, req.tokens, req.ntok, req.req_lens, req.nreq, req.req_pos, req.kv_caches, req.temperature, req.topk, req.topp, req.output);
+
+        state.proceed = false;
         lock.unlock();
-
-
-        // 防止推理阶段异常把线程直接杀掉：出错就退出线程
-        try {
-            inferDeviceBatch(meta, *rsrc, idev, ndev,
-                             req.tokens, req.ntok,
-                             req.req_lens, req.nreq, req.req_pos,
-                             req.kv_caches,
-                             req.temperature, req.topk, req.topp,
-                             req.output);
-        } catch (const std::exception &e) {
-            fprintf(stderr, "[ERROR] launchDevice(dev_id=%d) inferDeviceBatch failed: %s\n", dev_id, e.what());
-            fflush(stderr);
-            // 通知这次迭代结束，避免对端永等
-            {
-                std::lock_guard<std::mutex> lock2(state.mtx);
-                state.proceed = false;
-            }
-            state.cv_done.notify_one();
-            break;  // 退出线程；也可以选择继续视需求而定
-        } catch (...) {
-            fprintf(stderr, "[ERROR] launchDevice(dev_id=%d) inferDeviceBatch failed: unknown exception\n", dev_id);
-            fflush(stderr);
-            {
-                std::lock_guard<std::mutex> lock2(state.mtx);
-                state.proceed = false;
-            }
-            state.cv_done.notify_one();
-            break;
-        }
-
-
-        // 正常路径：本轮结束
-        {
-            std::lock_guard<std::mutex> lock2(state.mtx);
-            state.proceed = false;
-        }
         state.cv_done.notify_one();
     }
 
-
-    // =================== 清理 ===================
-    try {
-        releaseDeviceResource(*rsrc);
-    } catch (const std::exception &e) {
-        fprintf(stderr, "[WARN] launchDevice(dev_id=%d) releaseDeviceResource threw: %s\n", dev_id, e.what());
-        fflush(stderr);
-    } catch (...) {
-        fprintf(stderr, "[WARN] launchDevice(dev_id=%d) releaseDeviceResource threw unknown exception\n", dev_id);
-        fflush(stderr);
-    }
+    // Clean-Up
+    releaseDeviceResource(*rsrc);
 }
-
-
-
 
 JiugeModel::JiugeModel(const JiugeMeta *_meta, const JiugeWeights *weights, infiniDevice_t device_, std::vector<int> device_ids) : meta(*_meta) {
     fprintf(stderr, "[DEBUG] Enter JiugeModel constructor\n");

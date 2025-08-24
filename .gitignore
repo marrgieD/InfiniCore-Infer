@@ -27,3 +27,5 @@ cache/
 *.txt
 
 *.http
+
+model_summary*.txt

@@ -4,6 +4,7 @@
 #include "jiuge_impl.hpp"
 
 #include <cmath>
+#include <mutex>
 inline std::shared_ptr<Tensor> getInEmbd(
     JiugeMeta const *meta,
     JiugeWeights const *w) {
@@ -148,45 +149,16 @@ inline std::shared_ptr<Tensor> getMoeGate(
                 return a; // Mixtral官方实现是[E, d]，需要转置
 }
 
-// inline std::shared_ptr<Tensor> getMoeW1(
-//     JiugeMeta const *meta,
-//     JiugeWeights const *w,
-//     size_t layer) {
-//     auto shape = std::vector<size_t>({meta->num_local_experts, meta->di, meta->d});
-//     auto tensor = Tensor::weight((char *)(w->moe_w1[layer]), w->dt_mat, shape);
-//         // printf("DEBUG: getMoeW1- w->moe_w1[layer]=%p\n", (char *)(w->moe_w1[layer]));
-
-//     return w->transpose_linear_weights != 0 ? tensor->permute({0, 2, 1}) : tensor;
-// }
-
 inline std::shared_ptr<Tensor> getMoeW1(
     JiugeMeta const *meta,
     JiugeWeights const *w,
     size_t layer) {
-    
-    auto shape = std::vector<size_t>({meta->num_local_experts, meta->di, meta->d});
-    
-    // 计算所需内存大小
-    size_t total_size = meta->num_local_experts * meta->di * meta->d * sizeof(float); // 假设是float类型
-    
-    // 内存大小检查
-    if (total_size > 1024 * 1024 * 1024) { // 大于1GB时给出警告
-        printf("WARNING: MoE weight size is large: %.2f GB\n", total_size / (1024.0 * 1024.0 * 1024.0));
-    }
-    
-    // 检查输入指针有效性
-    if (!w->moe_w1[layer]) {
-        throw std::runtime_error("moe_w1 pointer is null for layer " + std::to_string(layer));
-    }
-    
-    try {
-        auto tensor = Tensor::weight((char *)(w->moe_w1[layer]), w->dt_mat, shape);
-        return w->transpose_linear_weights != 0 ? tensor->permute({0, 2, 1}) : tensor;
-    } catch (const std::exception& e) {
-        printf("ERROR: Failed to create MoE W1 tensor for layer %zu: %s\n", layer, e.what());
-        throw;
-    }
+    auto shape = std::vector<size_t>({meta->num_local_experts, meta->d, meta->di});
+     auto tensor = Tensor::weight((char *)(w->moe_w1[layer]), w->dt_mat, shape);
+     printf("DEBUG: getMoeW1- w->moe_w1[layer]=%p\n", (char *)(w->moe_w2[layer]));
+    return w->transpose_linear_weights != 0 ? tensor->permute({0, 2, 1}) : tensor;
 }
+
 
 inline std::shared_ptr<Tensor> getMoeW2(
     JiugeMeta const *meta,
